@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { DEFAULTS, S, saveSettings, sliderInputs } from './settings.js';
 import { sfx } from './sfx.js';
-import { DATA, SUN_DIR, buildings, camera, closestOnPoly, estimated, mulberry32, night, pointInPoly, queryBuildings, raycastCity, renderer, scene, sun, daytime, nextPhase, phaseName, clockText, updateDaytime, parks } from './world.js';
+import { DATA, SUN_DIR, buildings, camera, closestOnPoly, estimated, mulberry32, night, pointInPoly, queryBuildings, raycastCity, renderer, scene, sun, daytime, nextPhase, phaseName, clockText, updateDaytime, parks, benches, busStops } from './world.js';
 import { cars, updateTraffic, stepTraffic, collideCars, raycastCars, carAnchor } from './traffic.js';
 import { updatePeople, peopleNear, startle, peopleReady, deathClip } from './people.js';
 import { ANKLE_Y, HIP_Y, LOCO, OUTFIT_DEFAULT, OUTFIT_KEY, PIVOT_Y, RATE_MAX, applyOutfit, armL, armR, character, head, hero, heroLoaded, legL, legR, model, outfit, solveIK, spine, wristL, wristR } from './character.js';
@@ -15,7 +15,7 @@ export const BODY_RADIUS = 0.38, STEP_UP = 0.4, ROPE_ATTACH_Y = 1.3;
 export const player = { pos: new THREE.Vector3(), vel: new THREE.Vector3(), grounded: true, facing: 0, walkPhase: 0, fwd: new THREE.Vector3(0, 0, -1),
                  fx: { roll: 0, crouch: 0 },                                   // landing animations (seconds left)
                  wall: { touch: false, nx: 0, nz: 0, since: 9, time: 0, mode: '', top: 0, push: 0 },   // wall contact: run / cling / climb / jump
-                 hp: 100, hurtT: 9, dead: 0, safe: new THREE.Vector3(), safeT: 0, car: null };     // health, last safe spot, car being ridden
+                 hp: 100, hurtT: 9, dead: 0, car: null };     // health, seconds left lying down, car being ridden
 export const cam = { yaw: 0, pitch: -0.12, mode: 'third', dist: 5.5, actualDist: 5.5 };
 export const keys = {};
 export const state = { paused: true, fallback: false, aimHit: null, aimInRange: false, mouseX: 0, mouseY: 0, mouseIn: false, tensionG: 0, shake: 0 };
@@ -44,7 +44,7 @@ export function resetPlayer(at) {
   const p = at || SPAWN;
   player.pos.copy(p); player.vel.set(0, 0, 0); player.grounded = true;
   prevPos.copy(p); renderPos.copy(p); physAcc = 0;
-  player.hp = 100; player.hurtT = 9; player.dead = 0; player.safe.copy(p); player.car = null;
+  player.hp = 100; player.hurtT = 9; player.dead = 0; player.car = null;
   player.wall.mode = '';
   cam.yaw = 0; cam.pitch = -0.12; player.facing = 0;
   player.fwd.set(0, 0, -1); character.quaternion.identity(); anim.qBase.identity();
@@ -290,15 +290,12 @@ export function physicsStep(dt) {
   const fx = player.fx, wall = player.wall;
   fx.roll = Math.max(0, fx.roll - dt); fx.crouch = Math.max(0, fx.crouch - dt);
 
-  // health: down -> wait, then get up at the last safe spot; otherwise slowly heal a while after the last hit
+  // health: down -> wait, then get up right where you fell (once on the ground); otherwise heal a while after the last hit
   player.hurtT += dt;
   if (player.dead > 0) {
     player.dead -= dt;
-    if (player.dead <= 0) respawn();
-  } else if (player.hurtT > 5) player.hp = Math.min(100, player.hp + 6 * dt);
-  if (player.grounded && !player.dead && !player.car && player.hurtT > 1.5 && Math.abs(vel.y) < 0.1) {
-    player.safeT += dt; if (player.safeT > 1) { player.safeT = 0; player.safe.copy(pos); }
-  }
+    if (player.dead <= 0) { if (player.grounded) respawn(); else player.dead = 0.01; }
+  } else if (player.hurtT > 3) player.hp = Math.min(100, player.hp + 10 * dt);
   // riding a car roof: the car carries you along and turns you with it (your own velocity stays relative to it)
   if (player.car) {
     const c = player.car, dx = pos.x - c.px, dz = pos.z - c.pz, a = c.yaw - c.pyaw, ca = Math.cos(a), sa = Math.sin(a);
@@ -517,7 +514,7 @@ export function hitWall(nx, nz, top = 0) {
     vel.x *= 0.75; vel.z *= 0.75;
     state.shake = Math.max(state.shake, Math.min(0.8, into / 45));
     sfx.bump(Math.min(1, (into - 16) / 20));
-    damage((into - 14) * 2.2, '벽 충돌');                    // hurts instead of wiping the combo
+    damage((into - 18) * 0.9, '벽 충돌');                    // hurts (a little) instead of wiping the combo
   } else { vel.x -= nx * vn; vel.z -= nz * vn; }
 }
 // Touching down with vertical speed vy (< 0): a fast fall rolls forward if moving, otherwise crouches.
@@ -554,7 +551,7 @@ function die() {
   popup('쓰러졌어요… 잠시 후 다시 일어나요'); score.popT = 2.8;
 }
 function respawn() {
-  const yaw = cam.yaw, pitch = cam.pitch, at = player.safe.clone();
+  const yaw = cam.yaw, pitch = cam.pitch, at = player.pos.clone();   // get up where you fell
   resetPlayer(at);
   cam.yaw = yaw; cam.pitch = pitch;
   hurtFlash = 0;
@@ -567,7 +564,7 @@ function carHitPlayer(cr) {
     player.grounded = false; player.pos.y += 0.05;
     state.shake = Math.max(state.shake, Math.min(0.8, rel / 20));
     sfx.bump(Math.min(1, rel / 15)); sfx.honk();
-    damage(rel * 3.2, '차에 치임');
+    damage(rel * 1.2, '차에 치임');
     cr.car.brake = 2;
   }
 }
@@ -1103,6 +1100,10 @@ export function drawMinimap() {
   const x = 180, z = 180;
   mmg.fillStyle = '#ffc83d';                                  // coins (gems stay hidden)
   for (const c of coins) if (!c.gem && !c.got) { const [cx, cz] = mmTo(c.pos.x, c.pos.z); if (cx > -4 && cx < 364 && cz > -4 && cz < 364) mmg.fillRect(cx - 2, cz - 2, 4, 4); }
+  if (player.hp < 100) {                                      // first-aid kits show up on the map when you are hurt
+    mmg.fillStyle = '#ff4d55';
+    kits.forEach((k, i) => { if (!kitAvailable(i)) return; const [kx, kz] = mmTo(k.x, k.z); if (kx > -6 && kx < 366 && kz > -6 && kz < 366) { mmg.fillRect(kx - 5, kz - 1.5, 10, 3); mmg.fillRect(kx - 1.5, kz - 5, 3, 10); } });
+  }
   for (const r of Object.values(ropes)) if (r.state === 'attached') {
     const [ax, az] = mmTo(swingCenter(r).x, swingCenter(r).z);
     mmg.strokeStyle = '#ffffff'; mmg.lineWidth = 2; mmg.beginPath();
@@ -1249,6 +1250,47 @@ export function collectCoins() {                                     // every ph
     sfx.coin(c.gem);
   });
 }
+// ----- first-aid kits: +35 health, back 45 s after being taken -----
+// At every bus shelter, beside some benches and on some rooftops (fixed seed). Taken only when hurt.
+export const kits = [];
+{
+  const rnd = mulberry32(31337);
+  for (const s of busStops) kits.push(new THREE.Vector3(s.x + Math.sin(s.yaw) * 0.9, 1.0, s.z + Math.cos(s.yaw) * 0.9));
+  benches.forEach((b, i) => { if (i % 18 === 7) kits.push(new THREE.Vector3(b.x + Math.cos(b.yaw) * 1.3, 0.8, b.z - Math.sin(b.yaw) * 1.3)); });
+  const roofs = buildings.filter(b => !b.prop && b.h > 10 && b.h < 80 && Math.abs(b.area) > 300);
+  for (let n = 0, tries = 0; n < 50 && tries < 500; tries++) {
+    const b = roofs[Math.floor(rnd() * roofs.length)], x = (b.minX + b.maxX) / 2, z = (b.minZ + b.maxZ) / 2;
+    if (pointInPoly(b, x, z)) { kits.push(new THREE.Vector3(x, b.h + 1.0, z)); n++; }
+  }
+}
+const kitT = new Float32Array(kits.length);                          // seconds until it is back (0 = there)
+const kitBox = new THREE.InstancedMesh(new THREE.BoxGeometry(0.62, 0.46, 0.46), new THREE.MeshLambertMaterial({ color: 0xf4f4f2, emissive: 0x333333 }), Math.max(1, kits.length));
+const kitCross = new THREE.InstancedMesh(
+  (() => { const a = new THREE.BoxGeometry(0.42, 0.12, 0.48).toNonIndexed(), b = new THREE.BoxGeometry(0.12, 0.42, 0.48).toNonIndexed();
+           const g = new THREE.BufferGeometry(); for (const k of ['position', 'normal']) g.setAttribute(k, new THREE.Float32BufferAttribute([...a.attributes[k].array, ...b.attributes[k].array], 3)); return g; })(),
+  new THREE.MeshBasicMaterial({ color: 0xe0262e }), Math.max(1, kits.length));
+for (const m of [kitBox, kitCross]) { m.frustumCulled = false; scene.add(m); }
+export function updateKits(dt) {                                     // visuals, every frame
+  kits.forEach((k, i) => {
+    if (kitT[i] > 0) kitT[i] = Math.max(0, kitT[i] - dt);
+    _cp3.copy(k).y += Math.sin(clock * 2 + i) * 0.12;
+    _cq.setFromAxisAngle(UP, clock * 1.5 + i);
+    _cm.compose(_cp3, _cq, _cs.setScalar(kitT[i] > 0 ? 0 : 1));
+    kitBox.setMatrixAt(i, _cm); kitCross.setMatrixAt(i, _cm);
+  });
+  kitBox.instanceMatrix.needsUpdate = kitCross.instanceMatrix.needsUpdate = true;
+}
+export function collectKits() {                                      // every physics step
+  if (player.hp >= 100 || player.dead > 0) return;
+  _cp3.copy(player.pos).y += 1;
+  kits.forEach((k, i) => {
+    if (kitT[i] > 0 || k.distanceToSquared(_cp3) > 1.6 * 1.6) return;
+    kitT[i] = 45; player.hp = Math.min(100, player.hp + 35);
+    popup('구급상자 +35'); sfx.heal();
+  });
+}
+export const kitAvailable = i => kitT[i] <= 0;
+
 document.getElementById('reset').addEventListener('click', () => {
   Object.assign(S, DEFAULTS); saveSettings();
   for (const k in sliderInputs) { sliderInputs[k].input.value = S[k]; sliderInputs[k].show(); }
@@ -1359,7 +1401,7 @@ export function tick(dt) {
     updateLookKeys(dt);
     physAcc += dt;
     while (physAcc >= PHYS_DT) {
-      prevPos.copy(player.pos); stepTraffic(PHYS_DT, player); stepRopes(PHYS_DT); physicsStep(PHYS_DT); collectCoins(); updateScore(PHYS_DT); stepTA(PHYS_DT);
+      prevPos.copy(player.pos); stepTraffic(PHYS_DT, player); stepRopes(PHYS_DT); physicsStep(PHYS_DT); collectCoins(); collectKits(); updateScore(PHYS_DT); stepTA(PHYS_DT);
       physAcc -= PHYS_DT;
     }
     updateDaytime(dt);
@@ -1371,6 +1413,7 @@ export function tick(dt) {
   updateTraffic(dt, player.pos, night.k);
   updatePeople(state.paused ? 0 : dt, player, peopleHooks);
   updateCoins(dt);
+  updateKits(dt);
   updateCamera(dt);
   updateSpeedLines(dt);
   updateHealthView(dt);

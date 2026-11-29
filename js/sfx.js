@@ -57,6 +57,7 @@ export const sfx = (() => {
     },
     combo() { [784, 1175].forEach((f, i) => tone({ type: 'triangle', f0: f, peak: 0.08, dur: 0.3, delay: i * 0.09 })); },
     hurt(k) { tone({ type: 'sawtooth', f0: 320, f1: 140, peak: 0.05 + 0.08 * k, dur: 0.18 }); hiss({ type: 'lowpass', f0: 1200, f1: 200, q: 0.7, peak: 0.1 + 0.15 * k, dur: 0.15 }); },
+    heal() { [523, 659, 784].forEach((f, i) => tone({ type: 'sine', f0: f, peak: 0.1, dur: 0.22, delay: i * 0.06 })); },
     down() { tone({ type: 'triangle', f0: 440, f1: 110, peak: 0.12, dur: 0.9 }); },
     honk(near = 1) {
       if (!ctx || near < 0.05) return;
