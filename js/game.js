@@ -2,9 +2,11 @@
 import * as THREE from 'three';
 import { DEFAULTS, S, saveSettings, sliderInputs } from './settings.js';
 import { sfx } from './sfx.js';
-import { DATA, SUN_DIR, buildings, camera, closestOnPoly, estimated, mulberry32, night, pointInPoly, queryBuildings, raycastCity, renderer, scene, setNight, sun, updateNight } from './world.js';
+import { DATA, SUN_DIR, buildings, camera, closestOnPoly, estimated, mulberry32, night, pointInPoly, queryBuildings, raycastCity, renderer, scene, sun, daytime, nextPhase, phaseName, clockText, updateDaytime, parks } from './world.js';
+import { cars, updateTraffic, stepTraffic, collideCars, raycastCars, carAnchor } from './traffic.js';
+import { updatePeople, peopleNear, startle, peopleReady, deathClip } from './people.js';
 import { ANKLE_Y, HIP_Y, LOCO, OUTFIT_DEFAULT, OUTFIT_KEY, PIVOT_Y, RATE_MAX, applyOutfit, armL, armR, character, head, hero, heroLoaded, legL, legR, model, outfit, solveIK, spine, wristL, wristR } from './character.js';
-import { drawTAMinimap, ghost, recordTA, startTA, stepTA, stopTA, ta, taRings, updateGhost, updateTAView } from './timeattack.js';
+import { drawTAMinimap, ghost, recordTA, startTA, stepTA, stopTA, ta, route, openPlanner, updateGhost, updateTAView } from './timeattack.js';
 
 // ====================================================================
 // Game state
@@ -12,7 +14,8 @@ import { drawTAMinimap, ghost, recordTA, startTA, stepTA, stopTA, ta, taRings, u
 export const BODY_RADIUS = 0.38, STEP_UP = 0.4, ROPE_ATTACH_Y = 1.3;
 export const player = { pos: new THREE.Vector3(), vel: new THREE.Vector3(), grounded: true, facing: 0, walkPhase: 0, fwd: new THREE.Vector3(0, 0, -1),
                  fx: { roll: 0, crouch: 0 },                                   // landing animations (seconds left)
-                 wall: { touch: false, nx: 0, nz: 0, since: 9, time: 0, mode: '' } }; // wall contact for wall run / wall jump
+                 wall: { touch: false, nx: 0, nz: 0, since: 9, time: 0, mode: '', top: 0, push: 0 },   // wall contact: run / cling / climb / jump
+                 hp: 100, hurtT: 9, dead: 0, safe: new THREE.Vector3(), safeT: 0, car: null };     // health, last safe spot, car being ridden
 export const cam = { yaw: 0, pitch: -0.12, mode: 'third', dist: 5.5, actualDist: 5.5 };
 export const keys = {};
 export const state = { paused: true, fallback: false, aimHit: null, aimInRange: false, mouseX: 0, mouseY: 0, mouseIn: false, tensionG: 0, shake: 0 };
@@ -37,14 +40,17 @@ export const SPAWN = findSpawn();
 export const PHYS_DT = 1 / 240;
 export let physAcc = 0;
 export const prevPos = new THREE.Vector3(), renderPos = new THREE.Vector3();
-export function resetPlayer() {
-  player.pos.copy(SPAWN); player.vel.set(0, 0, 0); player.grounded = true;
-  prevPos.copy(SPAWN); renderPos.copy(SPAWN); physAcc = 0;
+export function resetPlayer(at) {
+  const p = at || SPAWN;
+  player.pos.copy(p); player.vel.set(0, 0, 0); player.grounded = true;
+  prevPos.copy(p); renderPos.copy(p); physAcc = 0;
+  player.hp = 100; player.hurtT = 9; player.dead = 0; player.safe.copy(p); player.car = null;
+  player.wall.mode = '';
   cam.yaw = 0; cam.pitch = -0.12; player.facing = 0;
   player.fwd.set(0, 0, -1); character.quaternion.identity(); anim.qBase.identity();
   anim.prevGrounded = true; anim.dip = anim.dipV = 0; anim.prevV.set(0, 0, 0); anim.acc.set(0, 0, 0);
   player.fx.roll = player.fx.crouch = 0; Object.assign(player.wall, { touch: false, since: 9, time: 0, mode: '' });
-  for (const r of Object.values(ropes)) { r.state = 'idle'; r.held = false; r.tension = r.tensionRaw = 0; }
+  for (const r of Object.values(ropes)) { r.state = 'idle'; r.held = false; r.tension = r.tensionRaw = 0; unhookCar(r); }
   endCombo(false);
 }
 
@@ -62,7 +68,8 @@ export function makeRope(side, wrist) {
   const dot = new THREE.Mesh(anchorGeo, ropeMat); dot.visible = false; scene.add(dot);
   return { side, wrist, dot, state: 'idle', held: false, hit: false, anchor: new THREE.Vector3(), launch: new THREE.Vector3(), dir: new THREE.Vector3(), tip: new THREE.Vector3(), tipDist: 0, targetDist: 0, len: 0, targetLen: 0,
            reeling: 0, tensionRaw: 0, tension: 0, tdir: new THREE.Vector3(),
-           pivots: [], wrapCool: 0 };   // pivots: building corners the rope is wrapped around (last = current swing center)
+           pivots: [], wrapCool: 0,     // pivots: building corners the rope is wrapped around (last = current swing center)
+           car: null, carLocal: null }; // a car the rope is hooked to (the anchor moves with it)
 }
 export const ropes = { L: makeRope('L', wristL), R: makeRope('R', wristR) };
 heroLoaded.then(() => { if (hero.ready) { ropes.L.wrist = hero.wrist.L; ropes.R.wrist = hero.wrist.R; } });   // fire from the skinned hands
@@ -78,7 +85,10 @@ export function computeAim() {
   camDir(_dir);
   const skip = cam.mode === 'third' ? cam.actualDist : 0;
   _o.copy(camera.position).addScaledVector(_dir, skip);
-  const hit = raycastCity(_o, _dir, S.ropeRange + 30);
+  let hit = raycastCity(_o, _dir, S.ropeRange + 30);
+  // cars can be hooked too: whichever is nearer along the aim
+  const ch = raycastCars(_o, _dir, hit ? hit.t : S.ropeRange + 30);
+  if (ch) hit = ch;
   _chest.copy(player.pos).y += ROPE_ATTACH_Y;
   state.aimHit = hit;
   state.aimInRange = !!hit && hit.point.distanceTo(_chest) <= S.ropeRange;
@@ -87,11 +97,14 @@ export function computeAim() {
 
 export function fireRope(side) {
   const r = ropes[side];
+  if (player.dead > 0) return;
   const hit = computeAim();
   r.wrist.getWorldPosition(_w);
   r.launch.copy(_w);
+  unhookCar(r);
   if (hit && state.aimInRange) {
     r.hit = true; r.anchor.copy(hit.point).addScaledVector(hit.normal, 0.05);
+    if (hit.car) { r.car = hit.car; r.carLocal = hit.local.clone(); hit.car.hooked++; }   // the anchor rides with the car
     r.dir.subVectors(r.anchor, _w); r.targetDist = r.dir.length(); r.dir.normalize();
   } else {
     r.hit = false;
@@ -102,6 +115,7 @@ export function fireRope(side) {
   sfx.shoot();
 }
 export function releaseRope(side) { ropes[side].held = false; }
+export function unhookCar(r) { if (r.car) { r.car.hooked = Math.max(0, r.car.hooked - 1); r.car = null; } }
 
 // Letting go while swinging upward gives a small boost along the motion (timing reward).
 export function applyReleaseBoost(r) {
@@ -136,7 +150,12 @@ export function yank() {
 // rope flight / attach / release: runs inside the fixed physics step so timing matches at any fps
 export function stepRopes(dt) {
   for (const r of Object.values(ropes)) {
+    if (r.car) {                                             // hooked to a car: the anchor moves with it
+      if (r.state === 'idle' || r.state === 'retracting') unhookCar(r);
+      else { carAnchor(r.car, r.carLocal, r.anchor); r.pivots.length = 0; }
+    }
     if (r.state === 'flying') {
+      if (r.car) { r.dir.subVectors(r.anchor, r.launch); r.targetDist = r.dir.length(); r.dir.normalize(); }
       if (!r.held) r.state = 'retracting';
       else {
         r.tipDist = Math.min(r.targetDist, r.tipDist + S.ropeSpeed * dt);
@@ -256,6 +275,7 @@ export function moveInput() {
   const fx = -Math.sin(cam.yaw), fz = -Math.cos(cam.yaw), rx = Math.cos(cam.yaw), rz = -Math.sin(cam.yaw);
   let x = fx * f + rx * s, z = fz * f + rz * s;
   const l = Math.hypot(x, z); if (l > 1) { x /= l; z /= l; }
+  if (player.dead > 0) x = z = 0;
   _in.x = x; _in.z = z;
   return _in;
 }
@@ -270,14 +290,50 @@ export function physicsStep(dt) {
   const fx = player.fx, wall = player.wall;
   fx.roll = Math.max(0, fx.roll - dt); fx.crouch = Math.max(0, fx.crouch - dt);
 
-  // Wall run / wall cling: airborne, touching a wall, pressing a move key that is not pointing away from it.
-  // Fast along the wall -> run along it with little gravity; slow -> slide down slowly. Limited time per contact.
+  // health: down -> wait, then get up at the last safe spot; otherwise slowly heal a while after the last hit
+  player.hurtT += dt;
+  if (player.dead > 0) {
+    player.dead -= dt;
+    if (player.dead <= 0) respawn();
+  } else if (player.hurtT > 5) player.hp = Math.min(100, player.hp + 6 * dt);
+  if (player.grounded && !player.dead && !player.car && player.hurtT > 1.5 && Math.abs(vel.y) < 0.1) {
+    player.safeT += dt; if (player.safeT > 1) { player.safeT = 0; player.safe.copy(pos); }
+  }
+  // riding a car roof: the car carries you along and turns you with it (your own velocity stays relative to it)
+  if (player.car) {
+    const c = player.car, dx = pos.x - c.px, dz = pos.z - c.pz, a = c.yaw - c.pyaw, ca = Math.cos(a), sa = Math.sin(a);
+    pos.x = c.x + dx * ca + dz * sa; pos.z = c.z - dx * sa + dz * ca;
+    cam.yaw += a;                                                   // the view turns with the car too
+  }
+
+  // Wall climb: push into a wall (on the ground, hold it a moment) to stick to it and climb with WASD.
+  // It holds until you jump off (Space), reach the top (you vault over the edge) or lose the wall.
+  const prevMode = wall.mode;
   wall.mode = '';
   if (player.grounded || attached) wall.time = 0;
-  const wantWall = !player.grounded && !attached && wall.since < 0.05 && wall.time < WALL_TIME &&
+  const into = -(input.x * wall.nx + input.z * wall.nz);       // how much the input points into the wall
+  const touching = wall.since < 0.12 && !attached && !player.dead;
+  if (touching && prevMode === 'climb' && wall.top - pos.y < 1.5 && into > 0.3) {
+    vel.set(-wall.nx * 3.5, 7, -wall.nz * 3.5);                // top out: pull up and over the edge
+    wall.push = 0; sfx.jump(); addStyle(20, '');
+  } else if (touching && wall.top > pos.y + 0.6) {
+    if (prevMode === 'climb' && !(player.grounded && into < -0.3)) wall.mode = 'climb';
+    else if (into > 0.7) { wall.push += dt; if (!player.grounded || wall.push > 0.18) wall.mode = 'climb'; }
+    else wall.push = 0;
+  } else wall.push = 0;
+
+  // Wall run / wall cling: airborne, touching a wall, pressing a move key that is not pointing away from it.
+  // Fast along the wall -> run along it with little gravity; slow -> slide down slowly. Limited time per contact.
+  const wantWall = !wall.mode && !player.grounded && !attached && wall.since < 0.05 && wall.time < WALL_TIME &&
                    (input.x || input.z) && input.x * wall.nx + input.z * wall.nz < 0.3;
   let gScale = 1;
-  if (wantWall) {
+  if (wall.mode === 'climb') {
+    const tx = -wall.nz, tz = wall.nx, side = input.x * tx + input.z * tz;
+    const sp = shift ? 6.5 : 4;
+    vel.y = into * sp;
+    vel.x = tx * side * sp * 0.8 - wall.nx * 2; vel.z = tz * side * sp * 0.8 - wall.nz * 2;   // and keep pressed to the wall
+    gScale = 0; player.climbSpeed = Math.hypot(vel.y, side * sp * 0.8);
+  } else if (wantWall) {
     const vn = vel.x * wall.nx + vel.z * wall.nz, along = Math.hypot(vel.x - wall.nx * vn, vel.z - wall.nz * vn);
     wall.mode = along > 7 ? 'run' : 'cling';
     gScale = wall.mode === 'run' ? 0.25 : 1;
@@ -305,9 +361,10 @@ export function physicsStep(dt) {
   vel.y -= S.gravity * gScale * dt;
   if (wall.mode === 'cling') vel.y = Math.max(vel.y, -2.5);
   if (wall.mode === 'run' && vel.y < -2) vel.y += (-2 - vel.y) * Math.min(1, 6 * dt);
-  if (player.grounded) {
+  if (wall.mode === 'climb') { /* velocity set above */ }
+  else if (player.grounded) {
     // rolling keeps its momentum; a hard landing (crouch) slows you down
-    const speed = fx.crouch > 0 ? 1.5 : shift && !attached ? 15 : 7.5;
+    const speed = player.dead ? 0 : fx.crouch > 0 ? 1.5 : shift && !attached ? 15 : 7.5;
     const k = fx.roll > 0 ? 1 - Math.exp(-0.8 * dt) : 1 - Math.exp(-12 * dt);
     vel.x += (input.x * speed - vel.x) * k;
     vel.z += (input.z * speed - vel.z) * k;
@@ -328,7 +385,7 @@ export function physicsStep(dt) {
     const hit = raycastCity(_P, _t, stepLen + BODY_RADIUS);
     if (hit && hit.normal.y === 0) {
       pos.addScaledVector(_t, Math.max(0, hit.t - BODY_RADIUS));
-      hitWall(hit.normal.x, hit.normal.z);
+      hitWall(hit.normal.x, hit.normal.z, hit.b.h);
       moved = true;
     }
   }
@@ -387,6 +444,13 @@ export function physicsStep(dt) {
     const b = buildings[i];
     if (b.h <= prevFeet + STEP_UP && b.h > support && pointInPoly(b, pos.x, pos.z)) support = b.h;
   }
+  // cars: a roof under you is ground (and you ride along); hitting one from the side pushes you away
+  const wasCar = player.car;
+  const cr = collideCars(pos, vel, prevFeet, BODY_RADIUS);
+  player.car = null;
+  if (cr.roof > support && pos.y <= cr.roof) { support = cr.roof; player.car = cr.roofCar; }
+  if (wasCar && !player.car) { vel.x += wasCar.vx; vel.z += wasCar.vz; }   // stepping or falling off keeps the car's speed
+  if (cr.hit) carHitPlayer(cr);
   if (pos.y <= support) {
     if (!player.grounded) land(vel.y);
     pos.y = support; if (vel.y < 0) vel.y = 0; player.grounded = true;
@@ -405,7 +469,7 @@ export function physicsStep(dt) {
     else if (c.d < BODY_RADIUS && c.d > 1e-6) { nx = (pos.x - c.x) / c.d; nz = (pos.z - c.z) / c.d; }
     else { nearWall = Math.min(nearWall, c.d); continue; }
     pos.x = c.x + nx * BODY_RADIUS; pos.z = c.z + nz * BODY_RADIUS;
-    hitWall(nx, nz);
+    hitWall(nx, nz, b.h);
   }
   wall.since = wall.touch ? 0 : wall.since + dt;
   // flying fast right past a wall without touching it
@@ -414,7 +478,7 @@ export function physicsStep(dt) {
 
   for (const r of Object.values(ropes)) if (r.state === 'attached') updateWrap(r, _P.copy(pos).setY(pos.y + ROPE_ATTACH_Y), dt);
 
-  const LIM = 1000;
+  const LIM = 1600;
   pos.x = Math.max(-LIM, Math.min(LIM, pos.x)); pos.z = Math.max(-LIM, Math.min(LIM, pos.z));
   const sp = vel.length(); if (sp > MAX_SPEED) vel.multiplyScalar(MAX_SPEED / sp);
 
@@ -442,9 +506,9 @@ export function physicsStep(dt) {
 
 // Wall contact with outward normal (nx, nz). Gentle contact just stops the motion into the wall;
 // a hard hit bounces off a little, shakes the camera and (very hard) breaks the combo.
-export function hitWall(nx, nz) {
+export function hitWall(nx, nz, top = 0) {
   const vel = player.vel, wall = player.wall;
-  wall.touch = true; wall.nx = nx; wall.nz = nz;
+  wall.touch = true; wall.nx = nx; wall.nz = nz; wall.top = top;
   const vn = vel.x * nx + vel.z * nz;
   if (vn >= 0) return;
   const into = -vn;
@@ -453,22 +517,79 @@ export function hitWall(nx, nz) {
     vel.x *= 0.75; vel.z *= 0.75;
     state.shake = Math.max(state.shake, Math.min(0.8, into / 45));
     sfx.bump(Math.min(1, (into - 16) / 20));
-    if (into > 24) endCombo(true);
+    damage((into - 14) * 2.2, '벽 충돌');                    // hurts instead of wiping the combo
   } else { vel.x -= nx * vn; vel.z -= nz * vn; }
 }
 // Touching down with vertical speed vy (< 0): a fast fall rolls forward if moving, otherwise crouches.
+// A long fall hurts; rolling out of it takes most of the impact.
 export function land(vy) {
   const v = player.vel, hs = Math.hypot(v.x, v.z), fx = player.fx;
   if (vy < -5) sfx.land(Math.min(1, (-vy - 5) / 25));
   if (vy > -14) return;
-  if (hs > 6) { fx.roll = ROLL_TIME; v.x *= 0.85; v.z *= 0.85; addStyle(50, '구르기 착지'); sfx.roll(); }
+  const rolled = hs > 6 && !player.dead;
+  if (rolled) { fx.roll = ROLL_TIME; v.x *= 0.85; v.z *= 0.85; addStyle(50, '구르기 착지'); sfx.roll(); }
   else fx.crouch = CROUCH_TIME;
   state.shake = Math.max(state.shake, Math.min(0.6, -vy / 60));
+  if (player.pos.y < 1) startle(player.pos.x, player.pos.z, 12);   // people nearby run from the impact
+  damage(rolled ? (-vy - 24) * 2.5 : (-vy - 17) * 3.5, '낙하');
+}
+
+// ----- health -----
+const hurtEl = document.getElementById('hurt'), hpFill = document.getElementById('hpFill'), hpText = document.getElementById('hpText');
+let hurtFlash = 0;
+export function damage(amount, why) {
+  if (player.dead > 0 || amount < 1) return;
+  player.hp = Math.max(0, player.hp - amount); player.hurtT = 0;
+  hurtFlash = Math.min(1, hurtFlash + 0.35 + amount / 60);
+  sfx.hurt(Math.min(1, amount / 50));
+  if (player.hp <= 0) die();
+  else if (why) popup(`${why} -${Math.round(amount)}`);
+}
+function die() {
+  player.dead = 3;                                            // seconds before getting up again
+  endCombo(true);
+  for (const s of ['L', 'R']) releaseRope(s);
+  player.wall.mode = '';
+  sfx.down();
+  popup('쓰러졌어요… 잠시 후 다시 일어나요'); score.popT = 2.8;
+}
+function respawn() {
+  const yaw = cam.yaw, pitch = cam.pitch, at = player.safe.clone();
+  resetPlayer(at);
+  cam.yaw = yaw; cam.pitch = pitch;
+  hurtFlash = 0;
+}
+// hit by a car from the side: thrown off its path, hurt by the speed difference
+function carHitPlayer(cr) {
+  const rel = cr.rel;
+  if (rel > 3) {
+    player.vel.set(cr.car.vx + cr.nx * (4 + rel * 0.4), 3 + rel * 0.25, cr.car.vz + cr.nz * (4 + rel * 0.4));
+    player.grounded = false; player.pos.y += 0.05;
+    state.shake = Math.max(state.shake, Math.min(0.8, rel / 20));
+    sfx.bump(Math.min(1, rel / 15)); sfx.honk();
+    damage(rel * 3.2, '차에 치임');
+    cr.car.brake = 2;
+  }
+}
+function updateHealthView(dt) {
+  hurtFlash = Math.max(0, hurtFlash - dt * 1.2);
+  const low = player.hp < 30 && !player.dead ? 0.25 + 0.15 * Math.sin(performance.now() / 180) : 0;
+  hurtEl.style.opacity = Math.max(hurtFlash, low, player.dead > 0 ? 0.6 : 0).toFixed(2);
+  hpFill.style.width = player.hp.toFixed(1) + '%';
+  hpText.textContent = Math.ceil(player.hp);
 }
 export const WALL_TIME = 1.6, ROLL_TIME = 0.55, CROUCH_TIME = 0.35;
 export function jump() {
   const w = player.wall;
-  if (player.grounded) { player.vel.y = 9; player.grounded = false; player.pos.y += 0.02; player.fx.roll = 0; sfx.jump(); }
+  if (player.dead > 0) return;
+  if (w.mode === 'climb') {                                   // jump off the wall you are climbing
+    player.vel.set(w.nx * 7, 6.5, w.nz * 7); w.mode = ''; w.push = 0; w.since = 9; sfx.jump();
+    return;
+  }
+  if (player.grounded) {
+    player.vel.y = 9; player.grounded = false; player.pos.y += 0.02; player.fx.roll = 0; sfx.jump();
+    if (player.car) { player.vel.x += player.car.vx; player.vel.z += player.car.vz; player.car = null; }   // keep the car's speed
+  }
   else if (w.since < 0.15 && w.time < WALL_TIME) {
     // wall jump: kick off the wall, up and away. Each jump uses up wall time, so climbing by
     // jumping is limited until you touch the ground or a rope again.
@@ -507,11 +628,12 @@ export function updateCharacter(dt) {
 
   // --- which motion are we in? Every motion keeps a weight that eases toward 1 (active) or 0, and all
   // poses below are mixed by these weights, so switching motion cross-fades instead of snapping. ---
-  const mode = player.airMode === 'dive' ? 'dive' : wall.mode ? 'wall' : player.grounded ? 'ground' : attachedAny() ? 'swing' : 'air';
+  const mode = player.dead > 0 ? (player.grounded ? 'ground' : 'air') : player.airMode === 'dive' ? 'dive' : wall.mode === 'climb' ? 'climb' : wall.mode ? 'wall'
+             : player.grounded ? 'ground' : attachedAny() ? 'swing' : 'air';
   const rate = mode === 'ground' && !anim.prevGrounded ? 16 : 9;           // plant the feet quickly on landing
   for (const m of MODES) W[m] += ((m === mode ? 1 : 0) - W[m]) * (1 - Math.exp(-rate * dt));
   anim.roll += ((fx.roll > 0 ? 1 : 0) - anim.roll) * (1 - Math.exp(-(fx.roll > 0 ? 16 : 10) * dt));
-  const gaitW = W.ground + W.wall, flyW = W.air + W.swing;
+  const gaitW = W.ground + W.wall, flyW = W.air + W.swing + W.climb;
 
   // landing: the hips dip and spring back up (a damped spring kicked by the fall speed)
   if (player.grounded && !anim.prevGrounded) anim.dipV += Math.min(3, Math.max(0, -anim.prevVy) * 0.11);
@@ -534,6 +656,7 @@ export function updateCharacter(dt) {
   anim.wallRun += ((wall.mode === 'run' ? 1 : 0) - anim.wallRun) * (1 - Math.exp(-8 * dt));
   const wl = 0.45 + 1.25 * anim.wallRun;
   addUp(W.wall, wall.nx * wl, 1, wall.nz * wl);
+  addUp(W.climb, 0, 1, 0);                                                        // climbing: upright against the wall
   // dive: tips over gradually toward head-first as the fall speeds up (upright at first, head-first by ~30 m/s)
   if (W.dive > 1e-3) { const k = clamp((sp - 6) / 24, 0, 1); _dv.copy(v).normalize().multiplyScalar(k).addScaledVector(UP, 1 - k); addUp(W.dive, _dv.x, _dv.y, _dv.z); }
   if (_up.lengthSq() < 0.01) _up.set(0, 1, 0).applyQuaternion(anim.qBase);
@@ -541,7 +664,8 @@ export function updateCharacter(dt) {
 
   // --- target forward: direction of travel, kept perpendicular to the up axis ---
   const yawFwdX = -Math.sin(cam.yaw), yawFwdZ = -Math.cos(cam.yaw);
-  if (mode === 'dive' && sp > 1) {                            // face the travel direction, then the ground as it tips over
+  if (mode === 'climb') _fw.set(-wall.nx, 0, -wall.nz);         // climbing: face the wall
+  else if (mode === 'dive' && sp > 1) {                       // face the travel direction, then the ground as it tips over
     const k = clamp((sp - 6) / 24, 0, 1);
     _fw.set(v.x, 0, v.z).normalize().multiplyScalar(1 - k); _fw.y -= k;
   }
@@ -561,7 +685,7 @@ export function updateCharacter(dt) {
   _bk.crossVectors(_rt, _up);
   _m4.makeBasis(_rt, _up, _bk);
   _qBody.setFromRotationMatrix(_m4);
-  const turnRate = W.ground * (cam.mode === 'first' ? 30 : 12) + (flyW + W.wall) * 5.5 + W.dive * 4;
+  const turnRate = W.ground * (cam.mode === 'first' ? 30 : 12) + (W.air + W.swing + W.wall) * 5.5 + W.dive * 4 + W.climb * 10;
   anim.qBase.slerp(_qBody, 1 - Math.exp(-turnRate * dt));
   // forward roll on a hard landing: one full turn around the right axis on top of the normal orientation
   const rollAngle = fx.roll > 0 && !hero.ready ? -2 * Math.PI * (1 - fx.roll / ROLL_TIME) : 0;   // the mocap roll turns over by itself
@@ -583,7 +707,7 @@ export function updateCharacter(dt) {
   // (the mocap body brings its own bounce, landing and roll, so it just stands on the ground)
   character.position.copy(renderPos).y += PIVOT_Y + (hero.ready ? 0 : (0.5 - PIVOT_Y) * anim.roll);
   // leaning far over on a wall run, the chest moves out from the wall so the feet (not the hips) touch it
-  const wallOut = W.wall * anim.wallRun * 0.7;
+  const wallOut = W.wall * anim.wallRun * 0.7 - W.climb * 0.12;                 // climbing: chest close to the wall
   character.position.x += wall.nx * wallOut; character.position.z += wall.nz * wallOut;
   model.position.y = hero.ready ? -PIVOT_Y : (-PIVOT_Y - groundY) * (1 - anim.roll) - (HIP_Y - 0.05) * anim.roll;
   character.updateMatrixWorld(true);
@@ -729,11 +853,15 @@ export function poseHero(dt, gs, moveF, lean, headPitch, headYaw) {
   // footsteps: the left foot plants at phase 0, the right at 0.5
   if (player.grounded && fx.roll <= 0 && s > 0.6 && (hero.phase < ph0 || (ph0 < 0.5 && hero.phase >= 0.5))) sfx.step(clamp(s / 10, 0, 1));
   // mix: roll > landing > (locomotion vs. air)
-  const loco = W.ground + W.wall, air = W.air + W.swing + W.dive, sum = loco + air || 1;
+  const loco = W.ground + W.wall, air = W.air + W.swing + W.dive + W.climb, sum = loco + air || 1;
   const roll = anim.roll;
   const landW = (1 - roll) * hero.landK * (1 - 0.7 * moveF) * clamp(1 - (hero.landT - 0.45) / 0.25, 0, 1);
   const rest = 1 - roll - landW, startW = hero.jumped ? clamp((1 - hero.airT) / 0.3, 0, 1) : 0;
-  const set = (name, w, t) => { const a = act[name]; a.setEffectiveWeight(w); a.time = Math.min(t, a.getClip().duration * 0.999); };
+  // knocked out: everything fades into the fall-down clip
+  hero.deadW = (hero.deadW || 0) + ((player.dead > 0 && act.Death01 ? 1 : 0) - (hero.deadW || 0)) * (1 - Math.exp(-8 * dt));
+  const alive = 1 - hero.deadW;
+  const set = (name, w, t) => { const a = act[name]; a.setEffectiveWeight(w * alive); a.time = Math.min(t, a.getClip().duration * 0.999); };
+  if (act.Death01) { act.Death01.setEffectiveWeight(hero.deadW); act.Death01.time = Math.min(act.Death01.getClip().duration * 0.999, Math.max(0, 3 - player.dead) * 1.1); }
   for (let j = 0; j < 4; j++) {
     const d = hero.clips[LOCO[j][0]].duration;
     set(LOCO[j][0], rest * loco / sum * lw[j], j === 0 ? hero.t % d : ((hero.phase + LOCO[j][2]) % 1) * d);
@@ -774,6 +902,25 @@ export function poseHero(dt, gs, moveF, lean, headPitch, headYaw) {
     }
   }
   if (Math.abs(lean) > 1e-3) rotateBone(b.spine_01, _hQ.setFromAxisAngle(_hA, -lean));
+  // climbing: hands reach hand over hand up the wall, knees step up alternately and point out to the sides
+  if (W.climb > 1e-3 && alive > 0.5) {
+    const wall = player.wall, cw = W.climb;
+    hero.climbPh = ((hero.climbPh || 0) + (player.wall.mode === 'climb' ? (player.climbSpeed || 0) : 0) * dt / 0.9) % 1;
+    const ph = hero.climbPh * Math.PI * 2;
+    _hN.set(0, 0, -1).applyQuaternion(character.quaternion);                               // body forward (into the wall)
+    for (const [s, side, off] of [['l', -1, 0], ['r', 1, Math.PI]]) {
+      const k = Math.sin(ph + off);
+      rotateBone(b['thigh_' + s], _hQ.setFromAxisAngle(_hA, (0.55 + 0.4 * k) * cw));
+      rotateBone(b['thigh_' + s], _hQ.setFromAxisAngle(_hN, -side * 0.35 * cw));
+      rotateBone(b['calf_' + s], _hQ.setFromAxisAngle(_hA, -(1.0 + 0.45 * k) * cw));
+    }
+    for (const side of ['L', 'R']) {
+      const a = hero.arms[side], k = Math.sin(ph + (side === 'L' ? Math.PI : 0));
+      _hT.set(renderPos.x - wall.nx * (BODY_RADIUS - 0.08), renderPos.y + 1.7 + 0.24 * k, renderPos.z - wall.nz * (BODY_RADIUS - 0.08)).addScaledVector(_hA, a.side * 0.28);
+      _hB.copy(_hA).multiplyScalar(a.side * 0.6).add(_hD.set(wall.nx * 0.4, -1, wall.nz * 0.4));   // elbows down and out
+      heroArmIK(a, _hT, _hB, cw * (1 - anim.rope[side]));
+    }
+  }
   // arms: pinned back in a dive, reaching along the rope while it is out
   for (const side of ['L', 'R']) {
     const a = hero.arms[side], rope = ropes[side];
@@ -813,9 +960,9 @@ export function gaitFoot(u, A, duty, lift, run, side, groundY) {
   }
   return _gf.set(side * 0.11, ANKLE_Y + groundY + y, z);
 }
-export const MODES = ['ground', 'air', 'swing', 'wall', 'dive'];
+export const MODES = ['ground', 'air', 'swing', 'wall', 'dive', 'climb'];
 export const anim = {
-  w: { ground: 1, air: 0, swing: 0, wall: 0, dive: 0 }, roll: 0, rope: { L: 0, R: 0 },
+  w: { ground: 1, air: 0, swing: 0, wall: 0, dive: 0, climb: 0 }, roll: 0, rope: { L: 0, R: 0 },
   ropeTgt: { L: new THREE.Vector3(-0.29, 0.92, 0), R: new THREE.Vector3(0.29, 0.92, 0) },
   phase: 0, run: 0, dip: 0, dipV: 0, prevGrounded: true, prevVy: 0, t: 0, wallRun: 0,
   qBase: new THREE.Quaternion(), acc: new THREE.Vector3(), prevV: new THREE.Vector3(),
@@ -920,11 +1067,21 @@ export const mm = document.getElementById('minimap'), mmg = mm.getContext('2d');
 export let bMinX = Infinity, bMaxX = -Infinity, bMinZ = Infinity, bMaxZ = -Infinity;
 for (const b of buildings) { bMinX = Math.min(bMinX, b.minX); bMaxX = Math.max(bMaxX, b.maxX); bMinZ = Math.min(bMinZ, b.minZ); bMaxZ = Math.max(bMaxZ, b.maxZ); }
 export const mmSpan = Math.max(bMaxX - bMinX, bMaxZ - bMinZ) * 1.04, mmCx = (bMinX + bMaxX) / 2, mmCz = (bMinZ + bMaxZ) / 2;
-export const mmBase = document.createElement('canvas'); mmBase.width = mmBase.height = 360;
+// The whole map is drawn once into a large image (about 1.5 m per pixel); the minimap shows a 700 m
+// window of it centred on the player, and the route planner reuses the same image.
+export const MM_RES = 2048, MM_VIEW = 700;
+export const mmBase = document.createElement('canvas'); mmBase.width = mmBase.height = MM_RES;
+export const mmPx = MM_RES / mmSpan;                                  // base-image pixels per metre
+export const mmToBase = (x, z) => [(x - mmCx) * mmPx + MM_RES / 2, (z - mmCz) * mmPx + MM_RES / 2];
+// world -> minimap canvas (360 px) around the player
+export const mmTo = (x, z) => [(x - player.pos.x) / MM_VIEW * 360 + 180, (z - player.pos.z) / MM_VIEW * 360 + 180];
 {
-  const g = mmBase.getContext('2d'), sc = 360 / mmSpan;
-  const tx = x => (x - mmCx) * sc + 180, tz = z => (z - mmCz) * sc + 180;
-  g.strokeStyle = 'rgba(40,44,50,0.9)'; g.lineCap = 'round';
+  const g = mmBase.getContext('2d'), sc = mmPx;
+  const tx = x => (x - mmCx) * sc + MM_RES / 2, tz = z => (z - mmCz) * sc + MM_RES / 2;
+  g.fillStyle = '#3a414a'; g.fillRect(0, 0, MM_RES, MM_RES);
+  g.fillStyle = '#5f8a4a';
+  for (const p of parks) { g.beginPath(); for (let i = 0; i < p.n; i++) (i ? g.lineTo : g.moveTo).call(g, tx(p.pts[2 * i]), tz(p.pts[2 * i + 1])); g.closePath(); g.fill(); }
+  g.strokeStyle = 'rgba(28,31,36,0.95)'; g.lineCap = 'round'; g.lineJoin = 'round';
   for (const [w, arr] of DATA.roads) {
     g.lineWidth = Math.max(1, w * sc); g.beginPath();
     for (let i = 0; i < arr.length; i += 2) (i ? g.lineTo : g.moveTo).call(g, tx(arr[i]), tz(arr[i + 1]));
@@ -940,17 +1097,18 @@ export const mmBase = document.createElement('canvas'); mmBase.width = mmBase.he
   }
 }
 export function drawMinimap() {
-  mmg.clearRect(0, 0, 360, 360);
-  mmg.drawImage(mmBase, 0, 0);
-  const sc = 360 / mmSpan, x = (player.pos.x - mmCx) * sc + 180, z = (player.pos.z - mmCz) * sc + 180;
+  mmg.fillStyle = '#20262e'; mmg.fillRect(0, 0, 360, 360);
+  const [bx, bz] = mmToBase(player.pos.x, player.pos.z), half = MM_VIEW / 2 * mmPx;
+  mmg.drawImage(mmBase, bx - half, bz - half, half * 2, half * 2, 0, 0, 360, 360);
+  const x = 180, z = 180;
   mmg.fillStyle = '#ffc83d';                                  // coins (gems stay hidden)
-  for (const c of coins) if (!c.gem && !c.got) mmg.fillRect((c.pos.x - mmCx) * sc + 178.5, (c.pos.z - mmCz) * sc + 178.5, 3, 3);
+  for (const c of coins) if (!c.gem && !c.got) { const [cx, cz] = mmTo(c.pos.x, c.pos.z); if (cx > -4 && cx < 364 && cz > -4 && cz < 364) mmg.fillRect(cx - 2, cz - 2, 4, 4); }
   for (const r of Object.values(ropes)) if (r.state === 'attached') {
-    const a = swingCenter(r);
+    const [ax, az] = mmTo(swingCenter(r).x, swingCenter(r).z);
     mmg.strokeStyle = '#ffffff'; mmg.lineWidth = 2; mmg.beginPath();
-    mmg.moveTo(x, z); mmg.lineTo((a.x - mmCx) * sc + 180, (a.z - mmCz) * sc + 180); mmg.stroke();
+    mmg.moveTo(x, z); mmg.lineTo(ax, az); mmg.stroke();
   }
-  drawTAMinimap(sc);
+  drawTAMinimap();
   mmg.save(); mmg.translate(x, z); mmg.rotate(-cam.yaw);
   mmg.fillStyle = '#3fc1c9'; mmg.strokeStyle = '#0b1620'; mmg.lineWidth = 2;
   mmg.beginPath(); mmg.moveTo(0, -11); mmg.lineTo(7, 8); mmg.lineTo(0, 4); mmg.lineTo(-7, 8); mmg.closePath(); mmg.fill(); mmg.stroke();
@@ -972,11 +1130,12 @@ export function updateHUD(dt) {
   const dist = state.aimHit ? state.aimHit.point.distanceTo(_chest.copy(player.pos).setY(player.pos.y + ROPE_ATTACH_Y)) : null;
   hud.innerHTML =
     `점수 <b>${score.total}</b> · 최고 콤보 <b>${score.best}</b> · 코인 <b>${nCoin}/${COIN_TOTAL}</b> · 보석 <b>${nGem}/${GEM_TOTAL}</b><br>` +
-    `속도 <b>${kmh.toFixed(0)}</b> km/h · 높이 <b>${player.pos.y.toFixed(1)}</b> m<br>` +
+    `시간 <b>${clockText()}</b> · <b>${phaseName()}</b> · 속도 <b>${kmh.toFixed(0)}</b> km/h · 높이 <b>${player.pos.y.toFixed(1)}</b> m<br>` +
     `시점 <b>${cam.mode === 'third' ? '3인칭' : '1인칭'}</b> · 조준 거리 <b>${dist === null ? '—' : dist.toFixed(0) + ' m'}</b>${dist !== null && !state.aimInRange ? ' (사거리 밖)' : ''}<br>` +
     `왼손 줄 <b>${ROPE_LABEL[ropes.L.state]}</b> · 오른손 줄 <b>${ROPE_LABEL[ropes.R.state]}</b>` +
     ` · 장력 <b>${(state.tensionG || 0).toFixed(1)}</b> G${(ropes.L.reeling || ropes.R.reeling) && (keys.ShiftLeft || keys.ShiftRight) ? ' · <b>감는 중</b>' : ''}` +
-    (player.wall.mode ? ` · <b>${player.wall.mode === 'run' ? '벽 달리기' : '벽 붙기'}</b>` : '') +
+    (player.wall.mode ? ` · <b>${{ run: '벽 달리기', cling: '벽 붙기', climb: '벽 타기' }[player.wall.mode]}</b>` : '') +
+    (player.car ? ' · <b>차 위</b>' : '') +
     (player.airMode ? ' · <b>다이브</b>' : '') +
     (state.fallback ? `<br><span style="color:#ffcf7a">마우스 고정 없음 모드 · 마우스를 화면 끝으로 밀거나 방향키로 시야 회전</span>` : '');
   drawMinimap();
@@ -988,7 +1147,7 @@ export function updateHUD(dt) {
 // Staying in the air earns combo points (speed, swings, wall runs, near misses, good release timing);
 // each swing / trick raises the multiplier. Standing on the ground for a moment banks the combo,
 // a hard wall hit throws it away.
-export const BEST_KEY = 'gangnam_swing_best', COIN_KEY = 'gangnam_swing_coins';
+export const BEST_KEY = 'gangnam_swing_best', COIN_KEY = 'gangnam_swing_coins_v2';   // v2: wider map, coins moved
 export const score = { total: 0, combo: 0, mult: 1, active: false, groundT: 0, nearCool: 0, best: 0, pop: '', popT: 0 };
 try { score.best = +localStorage.getItem(BEST_KEY) || 0; } catch (e) {}
 export function popup(text) { score.pop = text; score.popT = 1.4; }
@@ -1002,7 +1161,7 @@ export function endCombo(crashed) {
   if (!score.active) return;
   score.active = false;
   const pts = Math.round(score.combo * score.mult);
-  if (crashed) { popup(`충돌! 콤보 ${pts}점 날아감`); sfx.crash(); return; }
+  if (crashed) { if (pts > 0) popup(`쓰러짐! 콤보 ${pts}점 잃음`); sfx.crash(); return; }
   if (pts <= 0) return;
   sfx.combo();
   score.total += pts; popup(`콤보 확정 +${pts}`);
@@ -1038,21 +1197,21 @@ export const coins = [];
     return null;
   };
   const byHeight = buildings.filter(b => Math.abs(b.area) > 150).sort((a, b) => b.h - a.h);
-  for (const b of byHeight.slice(0, 6)) { const p = roofSpot(b); if (p) coins.push({ pos: p, gem: true }); }
+  for (const b of byHeight.slice(0, 10)) { const p = roofSpot(b); if (p) coins.push({ pos: p, gem: true }); }
   const roofs = byHeight.slice(6).filter(b => b.h > 12);
-  for (let i = 0; i < 36 && roofs.length; i++) {
+  for (let i = 0; i < 90 && roofs.length; i++) {
     const p = roofSpot(roofs.splice(Math.floor(rnd() * roofs.length), 1)[0]);
     if (p) coins.push({ pos: p, gem: false });
   }
   const rx = () => bMinX + 40 + rnd() * (bMaxX - bMinX - 80), rz = () => bMinZ + 40 + rnd() * (bMaxZ - bMinZ - 80);
-  for (let tries = 0, n = 0; n < 30 && tries < 4000; tries++) {
+  for (let tries = 0, n = 0; n < 70 && tries < 8000; tries++) {
     const x = rx(), z = rz(), y = 12 + rnd() * 38;
     if (!free(x, y, z, 3)) continue;
     let anchorable = false;
     for (const i of queryBuildings(x - 60, x + 60, z - 60, z + 60)) if (buildings[i].h > y + 8) { anchorable = true; break; }
     if (anchorable) { coins.push({ pos: new THREE.Vector3(x, y, z), gem: false }); n++; }
   }
-  for (let tries = 0, n = 0; n < 6 && tries < 6000; tries++) {
+  for (let tries = 0, n = 0; n < 12 && tries < 12000; tries++) {
     const x = rx(), z = rz();
     if (Math.hypot(x - SPAWN.x, z - SPAWN.z) < 80 || !free(x, 1.2, z, 1.0)) continue;
     let walls = 0;
@@ -1134,6 +1293,7 @@ document.getElementById('play').addEventListener('click', startGame);
 document.addEventListener('pointerlockerror', enterFallback);
 document.addEventListener('pointerlockchange', () => {
   if (isLocked()) setActive(true, false);
+  else if (state.planner) { for (const k in keys) keys[k] = false; releaseRope('L'); releaseRope('R'); }   // route planner open: stay paused, no menu
   else if (!state.fallback) setActive(false);
 });
 document.addEventListener('mousemove', e => {
@@ -1165,8 +1325,8 @@ document.addEventListener('keydown', e => {
   if ((e.code === 'ShiftLeft' || e.code === 'ShiftRight') && !e.repeat && !player.grounded) player.diveArmed = true;
   if (e.code === 'KeyV' && !e.repeat) cam.mode = cam.mode === 'third' ? 'first' : 'third';
   if (e.code === 'KeyR' && !e.repeat) { stopTA(); resetPlayer(); }
-  if (e.code === 'KeyT' && !e.repeat) startTA();
-  if (e.code === 'KeyN' && !e.repeat) setNight(!night.on);
+  if (e.code === 'KeyT' && !e.repeat) { if (ta.state === 'done' || ta.state === 'run' || ta.state === 'count') startTA(); else openPlanner(); }
+  if (e.code === 'KeyN' && !e.repeat) popup(`${nextPhase()} (${clockText()})`);
 });
 document.addEventListener('keyup', e => { keys[e.code] = false; });
 window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; releaseRope('L'); releaseRope('R'); });
@@ -1199,26 +1359,33 @@ export function tick(dt) {
     updateLookKeys(dt);
     physAcc += dt;
     while (physAcc >= PHYS_DT) {
-      prevPos.copy(player.pos); stepRopes(PHYS_DT); physicsStep(PHYS_DT); collectCoins(); updateScore(PHYS_DT); stepTA(PHYS_DT);
+      prevPos.copy(player.pos); stepTraffic(PHYS_DT, player); stepRopes(PHYS_DT); physicsStep(PHYS_DT); collectCoins(); updateScore(PHYS_DT); stepTA(PHYS_DT);
       physAcc -= PHYS_DT;
     }
+    updateDaytime(dt);
   }
   renderPos.lerpVectors(prevPos, player.pos, physAcc / PHYS_DT);
   updateCharacter(dt);
   recordTA(); updateGhost(); updateTAView();
   if (!state.paused) updateRopes(dt);
+  updateTraffic(dt, player.pos, night.k);
+  updatePeople(state.paused ? 0 : dt, player, peopleHooks);
   updateCoins(dt);
   updateCamera(dt);
   updateSpeedLines(dt);
-  updateNight(dt);
+  updateHealthView(dt);
   computeAim();
   updateHUD(dt);
   sfx.update(player.vel.length(), !state.paused);
   renderer.render(scene, camera);
 }
+// what pedestrians can do to the game (kept as callbacks so people.js does not depend on this file)
+const peopleHooks = { popup, addStyle, penalty: n => { score.total = Math.max(0, score.total - n); } };
+// the player uses the people's fall-down clip when knocked out
+peopleReady.then(() => { if (hero.ready && deathClip) { const a = hero.mixer.clipAction(deathClip); a.play(); a.setEffectiveWeight(0); hero.act.Death01 = a; } });
 document.getElementById('loading').remove();
 requestAnimationFrame(frame);
 
 // debug/test hooks
-window.__game = { player, cam, ropes, state, keys, fireRope, releaseRope, jump, yank, resetPlayer, buildings, S, estimated, tick, character, score, coins, anim, hero, camera, renderer, scene, sfx, ta, taRings, startTA, stopTA, ghost, night, setNight, outfit, applyOutfit };
+window.__game = { player, cam, ropes, state, keys, fireRope, releaseRope, jump, yank, resetPlayer, buildings, S, estimated, tick, character, score, coins, anim, hero, camera, renderer, scene, sfx, ta, route, startTA, stopTA, openPlanner, ghost, night, daytime, nextPhase, outfit, applyOutfit, cars, damage, peopleNear };
 console.log(`buildings: ${buildings.length} (estimated heights: ${estimated}), roads: ${DATA.roads.length}, snapshot: ${DATA.snapshot}`);

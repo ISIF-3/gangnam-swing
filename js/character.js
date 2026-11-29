@@ -168,7 +168,7 @@ export const hero = { ready: false, phase: 0, sp: 0, airT: 0, jumped: false, lan
 // locomotion clips: name, native ground speed (m/s), cycle phase where the left foot is planted (synced by phase)
 export const LOCO = [['Idle_Loop', 0, 0], ['Walk_Loop', 1.0, 0.28], ['Jog_Fwd_Loop', 5.6, 0.12], ['Sprint_Loop', 9.2, 0.17]], RATE_MAX = 1.45;
 export const CLOTHES_GLSL = `{
-  vec3 p = vBind; float ax = abs(p.x);              // bind pose: T-pose, feet at y = 0, facing +z
+  vec3 p = vBind / vec3(uBodyScale, 1.0); float ax = abs(p.x);   // bind pose: T-pose, feet at y = 0, facing +z (scaled to the male body)
   vec3 c = diffuseColor.rgb;
   if (ax > 0.2 && p.y > 1.28) {                     // arms
     if (ax < 0.655) c = cJacket; else if (ax < 0.7) c = cAccent;   // sleeve, rope launcher band at the wrist
@@ -182,12 +182,17 @@ export const CLOTHES_GLSL = `{
   diffuseColor.rgb = c;
 }`;
 export function clothed(map) {
+  return clothedWith(map, { jacket: jacketMat.color, dark: jacketDark.color, pants: pantsMat.color, shoe: shoeMat.color, sole: soleMat.color, accent: accentMat.color });
+}
+// clothes in the given colours; scale = the body's arm span / height relative to the male body (for the female body)
+export function clothedWith(map, col, scale = [1, 1]) {
   const m = new THREE.MeshLambertMaterial({ map });
   m.onBeforeCompile = sh => {
-    Object.assign(sh.uniforms, { cJacket: { value: jacketMat.color }, cDark: { value: jacketDark.color }, cPants: { value: pantsMat.color },
-                                 cShoe: { value: shoeMat.color }, cSole: { value: soleMat.color }, cAccent: { value: accentMat.color } });
+    Object.assign(sh.uniforms, { cJacket: { value: col.jacket }, cDark: { value: col.dark }, cPants: { value: col.pants },
+                                 cShoe: { value: col.shoe }, cSole: { value: col.sole }, cAccent: { value: col.accent },
+                                 uBodyScale: { value: new THREE.Vector2(...scale) } });
     sh.vertexShader = 'varying vec3 vBind;\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvBind = position;');
-    sh.fragmentShader = 'varying vec3 vBind;\nuniform vec3 cJacket, cDark, cPants, cShoe, cSole, cAccent;\n' +
+    sh.fragmentShader = 'varying vec3 vBind;\nuniform vec3 cJacket, cDark, cPants, cShoe, cSole, cAccent;\nuniform vec2 uBodyScale;\n' +
       sh.fragmentShader.replace('#include <map_fragment>', '#include <map_fragment>\n' + CLOTHES_GLSL);
   };
   return m;

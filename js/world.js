@@ -148,11 +148,33 @@ export function closestOnPoly(b, x, z) {
 // "buildings" (prop: true), so they block movement and ropes can catch on them like on any wall.
 export const LAMP_H = 8, TRUNK_H = 2.6;
 export const lamps = [], trees = [];
+// more street furniture: benches, rubbish bins, fire hydrants and bus shelters (all solid)
+export const benches = [], bins = [], hydrants = [], busStops = [];
 export function addProp(x, z, half, h) {
   const b = { pts: [x - half, z - half, x + half, z - half, x + half, z + half, x - half, z + half], n: 4, h, area: (2 * half) ** 2,
               minX: x - half, maxX: x + half, minZ: z - half, maxZ: z + half, color: [0.35, 0.36, 0.38], prop: true };
   gridAdd(b, buildings.push(b) - 1);
 }
+// rotated box footprint (half sizes hx along the local x axis, hz along local z), height h
+export function addPropRect(x, z, yaw, hx, hz, h) {
+  const c = Math.cos(yaw), s = Math.sin(yaw), pts = [];
+  for (const [lx, lz] of [[-hx, -hz], [hx, -hz], [hx, hz], [-hx, hz]]) pts.push(x + lx * c + lz * s, z - lx * s + lz * c);
+  let area = 0; for (let i = 0; i < 4; i++) { const j = (i + 1) % 4; area += pts[2 * i] * pts[2 * j + 1] - pts[2 * j] * pts[2 * i + 1]; }
+  const xs = [pts[0], pts[2], pts[4], pts[6]], zs = [pts[1], pts[3], pts[5], pts[7]];
+  const b = { pts, n: 4, h, area: area / 2, minX: Math.min(...xs), maxX: Math.max(...xs), minZ: Math.min(...zs), maxZ: Math.max(...zs), color: [0.35, 0.36, 0.38], prop: true };
+  gridAdd(b, buildings.push(b) - 1);
+}
+// parks and green areas (drawn as grass on the ground, with trees and benches)
+export const parks = (DATA.parks || []).map(arr => {
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity, area = 0;
+  const n = arr.length / 2;
+  for (let k = 0; k < n; k++) {
+    const x = arr[2 * k], z = arr[2 * k + 1], j = (k + 1) % n;
+    area += x * arr[2 * j + 1] - arr[2 * j] * z;
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x); minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+  }
+  return { pts: arr, n, minX, maxX, minZ, maxZ, area: Math.abs(area / 2) };
+}).filter(p => p.n >= 3 && p.area > 30);
 {
   const rnd = mulberry32(4242);
   // road segments in a coarse grid, to keep props off the carriageway of crossing roads
@@ -204,6 +226,58 @@ export function addProp(x, z, half, h) {
         }
       }
       along -= L;
+    }
+  }
+  // second pass, further from the kerb: benches and bins on wider streets, hydrants by the kerb, bus shelters
+  // on the big roads. Each kind has its own spacing so they do not line up.
+  const mark = (x, z) => { const k = pkey(x, z); if (!placed.has(k)) placed.set(k, []); placed.get(k).push([x, z]); };
+  const clearFor = (x, z, r) => {
+    if (onRoad(x, z)) return false;
+    for (const i of queryBuildings(x - r - 1, x + r + 1, z - r - 1, z + r + 1)) {
+      const b = buildings[i];
+      if (pointInPoly(b, x, z) || closestOnPoly(b, x, z).d < r) return false;
+    }
+    return true;
+  };
+  const KINDS = [
+    { list: benches, min: 7, step: 41, off: 2.7, r: 1.3, add: (x, z, yaw) => addPropRect(x, z, yaw, 0.9, 0.3, 0.45) },
+    { list: bins, min: 7, step: 57, off: 1.9, r: 0.6, add: (x, z) => addProp(x, z, 0.25, 1.0) },
+    { list: hydrants, min: 9, step: 97, off: 0.9, r: 0.5, add: (x, z) => addProp(x, z, 0.15, 0.8) },
+    { list: busStops, min: 14, step: 230, off: 2.6, r: 2.4, add: (x, z, yaw) => addPropRect(x, z, yaw, 2.0, 0.7, 2.6) },
+  ];
+  for (const kind of KINDS) {
+    for (const [w, arr] of DATA.roads) {
+      if (w < kind.min) continue;
+      let along = rnd() * kind.step;
+      const side = rnd() < 0.5 ? -1 : 1;
+      for (let i = 0; i + 3 < arr.length; i += 2) {
+        const x0 = arr[i], z0 = arr[i + 1], dx = arr[i + 2] - x0, dz = arr[i + 3] - z0, L = Math.hypot(dx, dz);
+        if (L < 0.01) continue;
+        const ux = dx / L, uz = dz / L;
+        for (; along < L; along += kind.step) {
+          const off = w / 2 + kind.off, x = x0 + ux * along - uz * off * side, z = z0 + uz * along + ux * off * side;
+          if (crowdedWithin(x, z, kind.r + 1.5) || !clearFor(x, z, kind.r)) continue;
+          const yaw = Math.atan2(uz * side, -ux * side);                // local +z faces the road
+          mark(x, z); kind.list.push({ x, z, yaw }); kind.add(x, z, yaw);
+        }
+        along -= L;
+      }
+    }
+  }
+  function crowdedWithin(x, z, r) {
+    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++)
+      for (const [px, pz] of placed.get(pkey(x + dx * 8, z + dz * 8)) || []) if (Math.hypot(px - x, pz - z) < r) return true;
+    return false;
+  }
+  // parks: trees scattered inside (about one per 150 m2) and a few benches
+  for (const p of parks) {
+    const n = Math.min(60, Math.floor(p.area / 150));
+    for (let k = 0, tries = 0; k < n && tries < n * 6; tries++) {
+      const x = p.minX + rnd() * (p.maxX - p.minX), z = p.minZ + rnd() * (p.maxZ - p.minZ);
+      if (!pointInPoly(p, x, z) || crowdedWithin(x, z, 5) || !clearFor(x, z, 1.5)) continue;
+      mark(x, z); k++;
+      if (rnd() < 0.15) { const yaw = rnd() * 6.283; benches.push({ x, z, yaw }); addPropRect(x, z, yaw, 0.9, 0.3, 0.45); }
+      else { trees.push({ x, z, s: 0.85 + rnd() * 0.6, yaw: rnd() * 6.283 }); addProp(x, z, 0.16, TRUNK_H); }
     }
   }
 }
@@ -352,8 +426,25 @@ export function buildGroundAndRoads() {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
   geo.computeVertexNormals();
-  const roads = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: 0x3f4247, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }));
+  const roads = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: 0x3f4247, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
   roads.receiveShadow = true; scene.add(roads);
+  // parks: grass polygons just above the ground, below the roads
+  const G = [];
+  for (const p of parks) {
+    const contour = [];
+    for (let i = 0; i < p.n; i++) contour.push(new THREE.Vector2(p.pts[2 * i], p.pts[2 * i + 1]));
+    let faces; try { faces = THREE.ShapeUtils.triangulateShape(contour, []); } catch (e) { faces = []; }
+    for (const [a, b, c] of faces) {
+      const va = contour[a], vb = contour[b], vc = contour[c];
+      const cy = (vb.y - va.y) * (vc.x - va.x) - (vb.x - va.x) * (vc.y - va.y);
+      for (const v of cy >= 0 ? [va, vb, vc] : [va, vc, vb]) G.push(v.x, 0.02, v.y);
+    }
+  }
+  if (G.length) {
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(G, 3)); g.computeVertexNormals();
+    const grass = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color: 0x7fa65a, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }));
+    grass.receiveShadow = true; scene.add(grass);
+  }
 }
 
 export function buildStreetProps() {
@@ -371,6 +462,25 @@ export function buildStreetProps() {
   inst(new THREE.CylinderGeometry(0.11, 0.16, TRUNK_H + 0.8, 7).translate(0, (TRUNK_H + 0.8) / 2, 0), new THREE.MeshLambertMaterial({ color: 0x6b4f36 }), trees, t => t.s);
   inst(new THREE.IcosahedronGeometry(1.7, 1).scale(1, 1.15, 1).translate(0, TRUNK_H + 1.4, 0),
        new THREE.MeshLambertMaterial({ color: 0x5c8c46, flatShading: true }), trees, t => t.s);
+  // bench: wooden seat and backrest on two metal legs (local +z faces the street)
+  const wood = new THREE.MeshLambertMaterial({ color: 0x9a6a3e });
+  inst(new THREE.BoxGeometry(1.8, 0.07, 0.45).translate(0, 0.45, 0.02), wood, benches, () => 1);
+  inst(new THREE.BoxGeometry(1.8, 0.35, 0.06).translate(0, 0.72, -0.22).rotateX(0), wood, benches, () => 1);
+  inst(new THREE.BoxGeometry(0.08, 0.45, 0.5).translate(-0.75, 0.22, 0), metal, benches, () => 1);
+  inst(new THREE.BoxGeometry(0.08, 0.45, 0.5).translate(0.75, 0.22, 0), metal, benches, () => 1);
+  // rubbish bin and fire hydrant
+  inst(new THREE.CylinderGeometry(0.25, 0.22, 1.0, 10).translate(0, 0.5, 0), new THREE.MeshLambertMaterial({ color: 0x2f5a43 }), bins, () => 1);
+  const red = new THREE.MeshLambertMaterial({ color: 0xc23b2e });
+  inst(new THREE.CylinderGeometry(0.13, 0.15, 0.7, 8).translate(0, 0.35, 0), red, hydrants, () => 1);
+  inst(new THREE.SphereGeometry(0.14, 8, 6).translate(0, 0.72, 0), red, hydrants, () => 1);
+  // bus shelter: glass back panel, roof, side panel, bench and a sign pole (local +z faces the street)
+  const glass = new THREE.MeshLambertMaterial({ color: 0x9fc4d8, transparent: true, opacity: 0.45 });
+  inst(new THREE.BoxGeometry(4.0, 2.3, 0.06).translate(0, 1.25, -0.6), glass, busStops, () => 1);
+  inst(new THREE.BoxGeometry(0.06, 2.3, 1.2).translate(-1.97, 1.25, 0), glass, busStops, () => 1);
+  inst(new THREE.BoxGeometry(4.3, 0.12, 1.6).translate(0, 2.6, 0.05), metal, busStops, () => 1);
+  inst(new THREE.BoxGeometry(3.4, 0.08, 0.4).translate(0, 0.48, -0.35), metal, busStops, () => 1);
+  inst(new THREE.BoxGeometry(0.1, 2.6, 0.1).translate(2.1, 1.3, 0.7), metal, busStops, () => 1);
+  inst(new THREE.BoxGeometry(0.5, 0.6, 0.06).translate(2.1, 2.4, 0.7), new THREE.MeshLambertMaterial({ color: 0x2a7bd6 }), busStops, () => 1);
 }
 export const UP_AXIS = new THREE.Vector3(0, 1, 0);
 
@@ -378,10 +488,31 @@ buildGroundAndRoads();
 buildCityMeshes();
 buildStreetProps();
 
-// ----- day / night -----
-// Night: dark blue sky and fog, dim moonlight, lit windows, and a warm pool of light under every street lamp
-// (flat glowing discs drawn additively on the street, so 2,400 lamps cost nothing extra in lighting).
-export const night = { on: false, k: 0 };
+// ----- time of day: morning, noon, evening, night -----
+// A clock runs through the day (one game day = 12 real minutes at speed 1). Sky, fog, sun colour,
+// strength and direction follow keyframes; the sun rises in the east, crosses the south and sets in the west.
+// At night: lit windows, dim moonlight, and a warm pool of light under every street lamp (flat glowing
+// discs drawn additively on the street, so thousands of lamps cost nothing extra in lighting).
+export const night = { k: 0 };
+export const daytime = { hour: 8, speed: 1 };                        // speed: game hours per real minute / 2
+const DAY_KEYS = [                                                   // hour, sky, hemi sky, hemi ground, hemi I, sun colour, sun I, night
+  [0, 0x0b1424, 0x6f84b8, 0x26262f, 0.35, 0xa8b8ff, 0.45, 1],
+  [4.8, 0x0e1830, 0x6f84b8, 0x26262f, 0.35, 0xa8b8ff, 0.45, 1],
+  [6, 0xe9a98a, 0xf3c9b0, 0x5a5048, 0.75, 0xffb27a, 1.1, 0.35],
+  [7.5, 0xbcd3ea, 0xe8eef8, 0x6a665a, 1.0, 0xffe6c8, 1.9, 0],
+  [12, 0xa9c8e8, 0xe4f0ff, 0x6e6a5c, 1.1, 0xfff6e8, 2.4, 0],
+  [16, 0xa9c4e0, 0xe4ecf8, 0x6e6a5c, 1.05, 0xffeed8, 2.1, 0],
+  [18, 0xee9e6e, 0xf6c39a, 0x5e5044, 0.8, 0xff9a52, 1.4, 0.2],
+  [19.2, 0x4a3f6e, 0x8a7fb0, 0x302a38, 0.5, 0xff7448, 0.5, 0.75],
+  [20.3, 0x0b1424, 0x6f84b8, 0x26262f, 0.35, 0xa8b8ff, 0.45, 1],
+  [24, 0x0b1424, 0x6f84b8, 0x26262f, 0.35, 0xa8b8ff, 0.45, 1],
+].map(([h, s, hs, hg, hi, sc, si, n]) => ({ h, sky: new THREE.Color(s), hemiSky: new THREE.Color(hs), hemiGround: new THREE.Color(hg), hemiI: hi, sun: new THREE.Color(sc), sunI: si, night: n }));
+export const PHASES = [['아침', 6], ['점심', 11], ['저녁', 17], ['밤', 20.5]];   // name, start hour (N key jumps to the next)
+export function phaseName(h = daytime.hour) { return h >= 20.5 || h < 6 ? '밤' : h >= 17 ? '저녁' : h >= 11 ? '점심' : '아침'; }
+export function clockText(h = daytime.hour) {
+  const hh = Math.floor(h), mm = Math.floor((h - hh) * 60);
+  return `${hh < 12 ? '오전' : '오후'} ${((hh + 11) % 12) + 1}:${String(mm).padStart(2, '0')}`;
+}
 export const lampPools = (() => {
   const c = document.createElement('canvas'); c.width = c.height = 128;
   const g = c.getContext('2d'), grd = g.createRadialGradient(64, 64, 0, 64, 64, 64);
@@ -394,27 +525,42 @@ export const lampPools = (() => {
   m.count = lamps.length; m.visible = false; m.renderOrder = 1; scene.add(m);
   return m;
 })();
-export const DAY = { sky: new THREE.Color(SKY), hemiSky: new THREE.Color(0xe4f0ff), hemiGround: new THREE.Color(0x6e6a5c), sun: new THREE.Color(0xfff0dc) };
-export const NIGHT = { sky: new THREE.Color(0x0b1424), hemiSky: new THREE.Color(0x6f84b8), hemiGround: new THREE.Color(0x26262f), sun: new THREE.Color(0xa8b8ff) };
-export const nightBtn = document.getElementById('night');
-export function setNight(on) {
-  night.on = on; nightBtn.textContent = on ? '낮으로' : '밤으로';
-  try { localStorage.setItem('gangnam_swing_night', on ? '1' : '0'); } catch (e) {}
+const DAY_KEY = 'gangnam_swing_daytime';
+try { const s = JSON.parse(localStorage.getItem(DAY_KEY) || 'null'); if (s) { daytime.hour = +s.hour % 24 || 8; daytime.speed = s.speed ?? 1; } } catch (e) {}
+const phaseBtn = document.getElementById('phase'), speedBtn = document.getElementById('dayspeed');
+const saveDay = () => { try { localStorage.setItem(DAY_KEY, JSON.stringify(daytime)); } catch (e) {} };
+// jump to the start of the next part of the day (N key / menu button)
+export function nextPhase() {
+  const h = daytime.hour;
+  const next = PHASES.find(([, s]) => s > h + 0.01) || PHASES[0];
+  daytime.hour = next[1]; saveDay(); updateDaytime(0, true);
+  return next[0];
 }
-nightBtn.addEventListener('click', () => setNight(!night.on));
-try { if (localStorage.getItem('gangnam_swing_night') === '1') { setNight(true); night.k = 1; } } catch (e) {}
-export function updateNight(dt, force) {
-  const target = night.on ? 1 : 0;
-  if (!force && night.k === target) return;
-  night.k = target > night.k ? Math.min(target, night.k + dt / 1.5) : Math.max(target, night.k - dt / 1.5);
-  const k = night.k;
-  scene.background.lerpColors(DAY.sky, NIGHT.sky, k); scene.fog.color.copy(scene.background);
-  scene.fog.far = 1300 - 450 * k;
-  hemi.color.lerpColors(DAY.hemiSky, NIGHT.hemiSky, k); hemi.groundColor.lerpColors(DAY.hemiGround, NIGHT.hemiGround, k);
-  hemi.intensity = 1.1 - 0.75 * k;
-  sun.color.lerpColors(DAY.sun, NIGHT.sun, k); sun.intensity = 2.2 - 1.75 * k;
+const SPEEDS = [[0, '멈춤'], [1, '보통'], [4, '빠르게']];
+function showSpeed() { if (speedBtn) speedBtn.textContent = '시간 흐름: ' + (SPEEDS.find(s => s[0] === daytime.speed) || SPEEDS[1])[1]; }
+phaseBtn?.addEventListener('click', () => nextPhase());
+speedBtn?.addEventListener('click', () => { const i = SPEEDS.findIndex(s => s[0] === daytime.speed); daytime.speed = SPEEDS[(i + 1) % SPEEDS.length][0]; showSpeed(); saveDay(); });
+showSpeed();
+const _skyA = new THREE.Color(), _moon = new THREE.Vector3(-0.35, 0.85, 0.4).normalize();
+let saveT = 0;
+export function updateDaytime(dt, force) {
+  if (dt > 0 && daytime.speed > 0) { daytime.hour = (daytime.hour + dt * daytime.speed * 2 / 60) % 24; saveT += dt; if (saveT > 5) { saveT = 0; saveDay(); } }
+  else if (!force) return;
+  const h = daytime.hour;
+  let i = 0; while (i < DAY_KEYS.length - 2 && DAY_KEYS[i + 1].h <= h) i++;
+  const a = DAY_KEYS[i], b = DAY_KEYS[i + 1], f = Math.min(1, Math.max(0, (h - a.h) / (b.h - a.h))), t = f * f * (3 - 2 * f);
+  scene.background.lerpColors(a.sky, b.sky, t); scene.fog.color.copy(scene.background);
+  hemi.color.lerpColors(a.hemiSky, b.hemiSky, t); hemi.groundColor.lerpColors(a.hemiGround, b.hemiGround, t);
+  hemi.intensity = a.hemiI + (b.hemiI - a.hemiI) * t;
+  sun.color.lerpColors(a.sun, b.sun, t); sun.intensity = a.sunI + (b.sunI - a.sunI) * t;
+  const k = night.k = a.night + (b.night - a.night) * t;
+  scene.fog.far = 1500 - 550 * k;
+  // sun path: east at 6h, high in the south at noon, west at 18h; at night the moon light comes from a fixed high direction
+  const ang = (h - 6) / 12 * Math.PI, el = Math.sin(ang);
+  SUN_DIR.set(Math.cos(ang), Math.max(0.12, el), 0.45).normalize();
+  if (el < 0.25) SUN_DIR.lerp(_moon, Math.min(1, (0.25 - el) / 0.35)).normalize();
   nightU.value = k;
   lampPools.visible = k > 0.01; lampPools.material.opacity = 0.6 * k;
   document.body.style.background = '#' + scene.background.getHexString();
 }
-updateNight(0, true);
+updateDaytime(0, true);

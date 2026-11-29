@@ -54,6 +54,16 @@
   .outfit label { display: flex; align-items: center; justify-content: space-between; }
   .outfit input { width: 38px; height: 22px; padding: 0; border: 1px solid rgba(255,255,255,0.3); border-radius: 4px; background: none; cursor: pointer; }
   button:disabled { opacity: 0.6; cursor: wait; }
+  #hp { position: fixed; left: 14px; bottom: 28px; width: 220px; pointer-events: none; font-size: 12px; text-shadow: 0 1px 2px rgba(0,0,0,0.7); }
+  #hp .bar { height: 10px; margin-top: 3px; border-radius: 5px; background: rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.3); overflow: hidden; }
+  #hp .fill { height: 100%; width: 100%; background: linear-gradient(90deg, #ff5d5d, #ffb347 45%, #7dffa8); transition: width 0.15s; }
+  #hurt { position: fixed; inset: 0; pointer-events: none; opacity: 0; background: radial-gradient(ellipse at center, rgba(200,0,0,0) 45%, rgba(200,0,0,0.75) 100%); }
+  #nav { position: fixed; left: 50%; top: 64px; width: 44px; height: 44px; margin-left: -22px; pointer-events: none; display: none; }
+  #route { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(8, 12, 18, 0.6); z-index: 10; }
+  #route .card { width: min(820px, calc(100vw - 32px)); }
+  #routeMap { display: block; width: min(100%, calc(100vh - 240px)); aspect-ratio: 1 / 1; margin: 0 auto; border-radius: 8px; background: #20262e; cursor: crosshair; touch-action: none; }
+  #routeInfo { font-size: 13px; color: var(--muted); margin: 8px 0 0; min-height: 1.3em; }
+  .btns.wrap { flex-wrap: wrap; }
   #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 16px; background: #1a2430; }
 </style>
 <script type="importmap">
@@ -71,8 +81,27 @@
 <div id="combo"></div>
 <div id="pop"></div>
 <canvas id="minimap" width="360" height="360"></canvas>
-<div id="keys">좌/우클릭 줄 · WASD 이동 · Space 점프/잡아채기/벽 점프 · Shift 달리기/줄 감기/다이브 · V 시점 · T 타임 어택 · N 낮/밤 · Esc 설정</div>
+<div id="keys">좌/우클릭 줄 · WASD 이동 · 벽으로 W = 벽 타기 · Space 점프/잡아채기/벽 점프 · Shift 달리기/줄 감기/다이브 · V 시점 · T 타임 어택 · N 시간대 · Esc 설정</div>
 <div id="attrib">지도 데이터 © OpenStreetMap contributors (ODbL)</div>
+<div id="hp">체력 <b id="hpText">100</b><div class="bar"><div class="fill" id="hpFill"></div></div></div>
+<div id="hurt"></div>
+<svg id="nav" viewBox="-22 -22 44 44"><path d="M0,-18 L12,10 L0,4 L-12,10 Z" fill="#ffd23d" stroke="#0b1620" stroke-width="2"/></svg>
+
+<div id="route">
+  <div class="card">
+    <h1 style="font-size:20px">타임 어택 경로 만들기</h1>
+    <p class="sub" style="margin-bottom:8px">지도를 클릭해 지나갈 지점을 순서대로 찍으세요. 첫 점이 출발, 마지막 점이 도착이에요. 우클릭 = 마지막 점 지우기 · 휠 = 확대/축소 · 드래그 = 지도 이동</p>
+    <canvas id="routeMap" width="900" height="900"></canvas>
+    <div id="routeInfo"></div>
+    <div class="btns wrap">
+      <button class="primary" id="routeGo">출발</button>
+      <button id="routeUndo">되돌리기</button>
+      <button id="routeClear">모두 지우기</button>
+      <button id="routePreset">기본 코스 (테헤란로)</button>
+      <button id="routeClose">닫기</button>
+    </div>
+  </div>
+</div>
 
 <div id="overlay">
   <div class="card">
@@ -86,27 +115,29 @@
           <li><kbd>Space</kbd>점프 · 매달린 중엔 잡아채기 (튕겨 날아가기)</li>
           <li><kbd>Shift</kbd>달리기 · 매달린 중엔 줄 감기</li>
           <li>공중에서 벽에 닿은 채 이동 키 = 벽 달리기 · 벽에서 <kbd>Space</kbd> = 벽 점프</li>
+          <li>벽을 향해 <kbd>W</kbd> = 벽 타기 (WASD로 오르내리기·옆으로, 꼭대기에서 넘어감)</li>
           <li>줄 없이 떨어지는 중 <kbd>Shift</kbd> 다이브 (빨리 떨어짐)</li>
           <li><kbd>좌클릭</kbd>왼손 줄 (누르고 있기 = 매달림)</li>
           <li><kbd>우클릭</kbd>오른손 줄</li>
           <li><kbd>V</kbd>3인칭 / 1인칭 전환</li>
           <li><kbd>←↑↓→</kbd>시야 회전 (보조)</li>
           <li><kbd>R</kbd>시작 위치로</li>
-          <li><kbd>T</kbd>타임 어택 시작 / 다시 하기</li>
-          <li><kbd>N</kbd>낮 / 밤 전환</li>
+          <li><kbd>T</kbd>타임 어택 경로 만들기 / 다시 하기</li>
+          <li><kbd>N</kbd>다음 시간대 (아침 → 점심 → 저녁 → 밤)</li>
           <li><kbd>Esc</kbd>일시정지 · 설정</li>
         </ul>
       </div>
       <div>
         <h2>게임</h2>
-        <p class="sub" style="margin-bottom:12px">도시 곳곳의 <b style="color:#ffc83d">코인</b>과 숨겨진 <b style="color:#6ff7ff">보석</b>을 모으세요. 땅에 닿지 않고 스윙·벽 달리기·아슬아슬 비행을 이어 가면 콤보 점수가 쌓이고, 땅에 내려서면 점수로 확정돼요. 벽에 세게 부딪히면 콤보가 날아가요.</p>
+        <p class="sub" style="margin-bottom:12px">도시 곳곳의 <b style="color:#ffc83d">코인</b>과 숨겨진 <b style="color:#6ff7ff">보석</b>을 모으세요. 땅에 닿지 않고 스윙·벽 달리기·아슬아슬 비행을 이어 가면 콤보 점수가 쌓이고, 땅에 내려서면 점수로 확정돼요. 벽이나 차에 세게 부딪히거나 높은 곳에서 떨어지면 <b style="color:#ff7a7a">체력</b>이 줄어요(구르기 착지는 덜 다쳐요). 체력이 다 떨어지면 쓰러지고 콤보를 잃어요. 길에는 차와 사람들이 다녀요. 차 지붕에 올라타거나 줄을 걸어 끌려갈 수 있어요.</p>
         <h2>타임 어택</h2>
-        <p class="sub" style="margin-bottom:12px"><b>T</b> 키를 누르면 강남역에서 테헤란로를 따라 링을 순서대로 통과하는 코스가 시작돼요. 최고 기록은 반투명 <b style="color:#9ff">고스트</b>로 함께 달려요. <span id="taBest"></span></p>
+        <p class="sub" style="margin-bottom:12px"><b>T</b> 키를 누르면 지도가 열려요. 위에서 지나갈 경로를 찍고 출발하면, 그 경로를 따라 지점을 순서대로 지나는 기록 경기가 시작돼요. 경로마다 최고 기록이 반투명 <b style="color:#9ff">고스트</b>로 함께 달려요. <span id="taBest"></span></p>
         <h2>설정</h2>
         <div id="sliders"></div>
         <h2>옷 색</h2>
         <div class="outfit" id="outfit"></div>
-        <div class="btns" style="margin-top:8px"><button id="night">밤으로</button></div>
+        <h2>시간</h2>
+        <div class="btns wrap" style="margin-top:0"><button id="phase">다음 시간대</button><button id="dayspeed">시간 흐름: 보통</button></div>
       </div>
     </div>
     <div class="btns">

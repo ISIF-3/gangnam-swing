@@ -56,6 +56,17 @@ export const sfx = (() => {
       notes.forEach((f, i) => tone({ type: 'triangle', f0: f, peak: 0.12, dur: gem ? 0.35 : 0.25, delay: i * 0.07 }));
     },
     combo() { [784, 1175].forEach((f, i) => tone({ type: 'triangle', f0: f, peak: 0.08, dur: 0.3, delay: i * 0.09 })); },
+    hurt(k) { tone({ type: 'sawtooth', f0: 320, f1: 140, peak: 0.05 + 0.08 * k, dur: 0.18 }); hiss({ type: 'lowpass', f0: 1200, f1: 200, q: 0.7, peak: 0.1 + 0.15 * k, dur: 0.15 }); },
+    down() { tone({ type: 'triangle', f0: 440, f1: 110, peak: 0.12, dur: 0.9 }); },
+    honk(near = 1) {
+      if (!ctx || near < 0.05) return;
+      const t = ctx.currentTime;
+      for (const f of [392, 494]) { const o = ctx.createOscillator(), g = ctx.createGain(); o.type = 'square'; o.frequency.value = f;
+        g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.035 * near, t + 0.02); g.gain.setValueAtTime(0.035 * near, t + 0.32); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.4);
+        o.connect(g); g.connect(out); o.start(t); o.stop(t + 0.45); }
+    },
+    cheer() { hiss({ f0: 1800, f1: 2600, q: 0.5, peak: 0.06, dur: 0.9, a: 0.15 }); [880, 1320].forEach((f, i) => tone({ type: 'triangle', f0: f, peak: 0.04, dur: 0.2, delay: 0.1 + i * 0.12 })); },
+    oof() { tone({ type: 'sine', f0: 260, f1: 150, peak: 0.12, dur: 0.22 }); hiss({ type: 'lowpass', f0: 800, f1: 200, q: 0.6, peak: 0.12, dur: 0.15 }); },
     beep(go) { tone({ type: 'triangle', f0: go ? 1320 : 660, peak: 0.14, dur: go ? 0.5 : 0.16 }); },
     ring() { tone({ type: 'triangle', f0: 988, f1: 1480, peak: 0.1, dur: 0.18 }); hiss({ f0: 2500, f1: 6000, q: 1, peak: 0.05, dur: 0.15 }); },
     finish() { [784, 988, 1175, 1568].forEach((f, i) => tone({ type: 'triangle', f0: f, peak: 0.12, dur: i === 3 ? 0.7 : 0.25, delay: i * 0.11 })); },
