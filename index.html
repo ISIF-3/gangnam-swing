@@ -66,9 +66,18 @@
   .btns.wrap { flex-wrap: wrap; }
   #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 16px; background: #1a2430; }
 </style>
-<script type="importmap">
-{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-               "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+<script>
+// Release version: change it with every release. The game's files get "?v=..." added (through this import
+// map), so browsers load the new files right away instead of mixing old cached ones with new ones.
+window.GAME_VERSION = '2026-11-29b';
+(() => {
+  const imports = { three: 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js',
+                    'three/addons/': 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/' };
+  for (const f of ['game', 'world', 'character', 'settings', 'sfx', 'traffic', 'people', 'timeattack'])
+    imports[new URL(`js/${f}.js`, location.href).href] = new URL(`js/${f}.js?v=${GAME_VERSION}`, location.href).href;
+  const s = document.createElement('script'); s.type = 'importmap'; s.textContent = JSON.stringify({ imports });
+  document.currentScript.after(s);
+})();
 </script>
 </head>
 <body>
@@ -149,7 +158,7 @@
   </div>
 </div>
 
-<script src="city_data.js"></script>
-<script type="module" src="js/game.js"></script>
+<script>document.write(`<script src="city_data.js?v=${GAME_VERSION}"><\/script>`);</script>
+<script type="module">import './js/game.js';</script>
 </body>
 </html>
